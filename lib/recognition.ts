@@ -1,5 +1,6 @@
 
 import { createWorker } from "tesseract.js";
+import { pipeline } from "@huggingface/transformers";
 
 export type RecognitionResult = {
   answers: string[];
@@ -7,6 +8,13 @@ export type RecognitionResult = {
   text: string;
   note: string;
 };
+
+type OCRPipeline = (
+  image: Blob
+) => Promise<Array<{ generated_text?: string }>>;
+
+let handwritingModel: OCRPipeline | null = null;
+let modelPromise: Promise<OCRPipeline> | null = null;
 
 function normalizeText(value: string): string {
   return value
@@ -31,16 +39,14 @@ function parseAnswers(
   options: string[]
 ): string[] {
   const answers = Array(questionCount).fill("");
-  const allowed = new Set(
-    options.map(option => option.toUpperCase())
-  );
+  const allowed = new Set(options.map(x => x.toUpperCase()));
 
   const lines = normalizeText(text)
     .split("\n")
-    .map(line => line.trim())
+    .map(x => x.trim())
     .filter(Boolean);
 
-  // Read numbered answers such as 1. A, (2) B or 3 - C.
+  // Numbered answers: 1. A, 2) B, 3 - C.
   for (const line of lines) {
     const match = line.match(
       /^\s*[\[(]?\s*(\d{1,3})\s*[\])}.:\-]?\s*([A-J])\s*$/i
@@ -48,20 +54,19 @@ function parseAnswers(
 
     if (!match) continue;
 
-    const question = Number(match[1]);
+    const number = Number(match[1]);
     const answer = match[2].toUpperCase();
 
     if (
-      question >= 1 &&
-      question <= questionCount &&
+      number >= 1 &&
+      number <= questionCount &&
       allowed.has(answer)
     ) {
-      answers[question - 1] = answer;
+      answers[number - 1] = answer;
     }
   }
 
-  // Read formats where the question number and answer
-  // appear on separate lines.
+  // Number and answer on adjacent lines.
   for (let i = 0; i < lines.length - 1; i++) {
     const numberMatch = lines[i].match(
       /^\s*[\[(]?\s*(\d{1,3})\s*[\])}.:]?\s*$/
@@ -73,39 +78,39 @@ function parseAnswers(
 
     if (!numberMatch || !answerMatch) continue;
 
-    const question = Number(numberMatch[1]);
+    const number = Number(numberMatch[1]);
     const answer = answerMatch[1].toUpperCase();
 
     if (
-      question >= 1 &&
-      question <= questionCount &&
+      number >= 1 &&
+      number <= questionCount &&
       allowed.has(answer)
     ) {
-      answers[question - 1] = answer;
+      answers[number - 1] = answer;
     }
   }
 
-  // Read one answer letter per line.
-  const letterLines = lines
-    .map(line => {
-      const cleaned = line
-        .replace(/^\s*\d{1,3}\s*[).:\-]?\s*/, "")
-        .replace(/[^A-J]/g, " ")
-        .trim();
+  // One answer letter per line.
+  const letterLines = lines.map(line => {
+    const cleaned = line
+      .replace(/^\s*\d{1,3}\s*[).:\-]?\s*/, "")
+      .replace(/[^A-J]/g, " ")
+      .trim();
 
-      const tokens = cleaned.split(/\s+/).filter(Boolean);
+    const tokens = cleaned.split(/\s+/).filter(Boolean);
 
-      return tokens.length === 1 && allowed.has(tokens[0])
-        ? tokens[0]
-        : "";
-    })
-    .filter(Boolean);
+    return tokens.length === 1 && allowed.has(tokens[0])
+      ? tokens[0]
+      : "";
+  });
+
+  const cleanLetters = letterLines.filter(Boolean);
 
   if (
     answers.filter(Boolean).length === 0 &&
-    letterLines.length >= 3
+    cleanLetters.length >= 3
   ) {
-    letterLines
+    cleanLetters
       .slice(0, questionCount)
       .forEach((answer, index) => {
         answers[index] = answer;
@@ -115,31 +120,66 @@ function parseAnswers(
   return answers;
 }
 
-async function enhanceImage(image: Blob): Promise<Blob | null> {
+async function getHandwritingModel(): Promise<OCRPipeline> {
+  if (handwritingModel) return handwritingModel;
+
+  if (!modelPromise) {
+    modelPromise = (async () => {
+      const createPipeline = pipeline as any;
+
+      const recognizer = await createPipeline(
+        "image-to-text",
+        "Xenova/trocr-small-handwritten"
+      );
+
+      return recognizer as OCRPipeline;
+    })();
+  }
+
+  try {
+    handwritingModel = await modelPromise;
+    return handwritingModel;
+  } catch (error) {
+    modelPromise = null;
+    throw error;
+  }
+}
+
+async function createEnhancedImage(image: Blob): Promise<Blob | null> {
   try {
     const bitmap = await createImageBitmap(image);
 
     try {
+      const maxDimension = 1800;
       const scale = Math.min(
         2,
-        1800 / Math.max(bitmap.width, bitmap.height)
+        maxDimension / Math.max(bitmap.width, bitmap.height)
       );
 
-      const width = Math.max(1, Math.round(bitmap.width * scale));
-      const height = Math.max(1, Math.round(bitmap.height * scale));
-
       const canvas = document.createElement("canvas");
-      canvas.width = width;
-      canvas.height = height;
+      canvas.width = Math.max(1, Math.round(bitmap.width * scale));
+      canvas.height = Math.max(1, Math.round(bitmap.height * scale));
 
       const context = canvas.getContext("2d");
       if (!context) return null;
 
       context.imageSmoothingEnabled = true;
       context.imageSmoothingQuality = "high";
-      context.drawImage(bitmap, 0, 0, width, height);
+      context.drawImage(
+        bitmap,
+        0,
+        0,
+        canvas.width,
+        canvas.height
+      );
 
-      const frame = context.getImageData(0, 0, width, height);
+      const frame = context.getImageData(
+        0,
+        0,
+        canvas.width,
+        canvas.height
+      );
+
       const pixels = frame.data;
 
       for (let i = 0; i < pixels.length; i += 4) {
@@ -172,6 +212,97 @@ async function enhanceImage(image: Blob): Promise<Blob | null> {
   }
 }
 
+// Divide the page into overlapping horizontal sections.
+// This gives the handwriting model smaller image regions.
+async function createSections(image: Blob): Promise<Blob[]> {
+  const bitmap = await createImageBitmap(image);
+
+  try {
+    const sections: Blob[] = [];
+    const sectionCount = 3;
+    const overlap = 0.08;
+
+    for (let i = 0; i < sectionCount; i++) {
+      const start = Math.max(
+        0,
+        Math.floor(
+          bitmap.height *
+          (i / sectionCount - overlap / 2)
+        )
+      );
+
+      const end = Math.min(
+        bitmap.height,
+        Math.ceil(
+          bitmap.height *
+          ((i + 1) / sectionCount + overlap / 2)
+        )
+      );
+
+      const canvas = document.createElement("canvas");
+      canvas.width = bitmap.width;
+      canvas.height = end - start;
+
+      const context = canvas.getContext("2d");
+      if (!context) continue;
+
+      context.drawImage(
+        bitmap,
+        0,
+        start,
+        bitmap.width,
+        end - start,
+        0,
+        0,
+        bitmap.width,
+        end - start
+      );
+
+      const section = await new Promise<Blob | null>(resolve => {
+        canvas.toBlob(resolve, "image/png");
+      });
+
+      if (section) sections.push(section);
+    }
+
+    return sections;
+  } finally {
+    bitmap.close();
+  }
+}
+
+async function runHandwritingRecognition(
+  image: Blob
+): Promise<string[]> {
+  const recognizer = await getHandwritingModel();
+  const sections = await createSections(image);
+  const results: string[] = [];
+
+  for (let i = 0; i < sections.length; i++) {
+    try {
+      const output = await recognizer(sections[i]);
+
+      const text = output
+        .map(item => item.generated_text || "")
+        .filter(Boolean)
+        .join("\n");
+
+      if (text.trim()) {
+        results.push(
+          `[Handwriting model section ${i + 1}]\n${text}`
+        );
+      }
+    } catch (error) {
+      console.error(
+        `MARKPRO handwriting section ${i + 1} failed:`,
+        error
+      );
+    }
+  }
+
+  return results;
+}
+
 export async function recognizeAnswerSheet(
   image: Blob,
   questionCount: number,
@@ -186,79 +317,79 @@ export async function recognizeAnswerSheet(
   }
 
   const answers = Array(questionCount).fill("");
-  const allText: string[] = [];
+  const diagnosticText: string[] = [];
   const errors: string[] = [];
 
+  // Handwriting recognition.
+  try {
+    diagnosticText.push(
+      ...await runHandwritingRecognition(image)
+    );
+  } catch (error) {
+    console.error("MARKPRO handwriting model error:", error);
+    errors.push(
+      "Handwriting model could not run. Check your internet connection and try again."
+    );
+  }
+
+  // Read the original image with Tesseract as a second method.
   let worker: Awaited<ReturnType<typeof createWorker>> | null = null;
 
   try {
-    console.log("MARKPRO: Starting Tesseract-only recognition.");
-
     worker = await createWorker("eng");
 
-    console.log("MARKPRO: Tesseract worker ready.");
+    const original = await worker.recognize(image);
+    const originalText = original.data.text || "";
 
-    // First pass: original image.
-    try {
-      const originalResult = await worker.recognize(image);
-      const originalText = originalResult.data.text || "";
+    if (originalText.trim()) {
+      diagnosticText.push(
+        "[Tesseract original]\n" + originalText
+      );
+    }
 
-      console.log("MARKPRO Tesseract original text:", originalText);
+    const originalAnswers = parseAnswers(
+      originalText,
+      questionCount,
+      options
+    );
 
-      if (originalText.trim()) {
-        allText.push("[Tesseract original]\n" + originalText);
+    originalAnswers.forEach((answer, index) => {
+      if (answer) answers[index] = answer;
+    });
 
-        const detected = parseAnswers(
-          originalText,
+    // Try the enhanced image when answers are still missing.
+    if (answers.filter(Boolean).length < questionCount) {
+      const enhanced = await createEnhancedImage(image);
+
+      if (enhanced) {
+        const enhancedResult = await worker.recognize(enhanced);
+        const enhancedText = enhancedResult.data.text || "";
+
+        if (enhancedText.trim()) {
+          diagnosticText.push(
+            "[Tesseract enhanced]\n" + enhancedText
+          );
+        }
+
+        const enhancedAnswers = parseAnswers(
+          enhancedText,
           questionCount,
           options
         );
 
-        detected.forEach((answer, index) => {
-          if (answer) answers[index] = answer;
+        enhancedAnswers.forEach((answer, index) => {
+          if (!answers[index] && answer) {
+            answers[index] = answer;
+          }
         });
       }
-    } catch (error) {
-      console.error("MARKPRO original OCR failed:", error);
-      errors.push("Original image recognition failed.");
     }
-
-    // Second pass: enhanced image, if answers are still missing.
-    if (answers.filter(Boolean).length < questionCount) {
-      const enhanced = await enhanceImage(image);
-
-      if (enhanced) {
-        try {
-          const enhancedResult = await worker.recognize(enhanced);
-          const enhancedText = enhancedResult.data.text || "";
-
-          console.log("MARKPRO Tesseract enhanced text:", enhancedText);
-
-          if (enhancedText.trim()) {
-            allText.push("[Tesseract enhanced]\n" + enhancedText);
-
-            const detected = parseAnswers(
-              enhancedText,
-              questionCount,
-              options
-            );
-
-            detected.forEach((answer, index) => {
-              if (!answers[index] && answer) {
-                answers[index] = answer;
-              }
-            });
-          }
-        } catch (error) {
-          console.error("MARKPRO enhanced OCR failed:", error);
-          errors.push("Enhanced image recognition failed.");
-        }
-      }
-    }
+  } catch (error) {
+    console.error("MARKPRO Tesseract error:", error);
+    errors.push("Tesseract recognition could not complete.");
   } finally {
     if (worker) {
       await worker.terminate();
-      console.log("MARKPRO: Tesseract worker terminated.");
     }
   }
 
@@ -267,11 +398,11 @@ export async function recognizeAnswerSheet(
   return {
     answers,
     recognized,
-    text: allText.join("\n\n---\n\n"),
-    note: recognized > 0
-      ? `Tesseract suggested ${recognized} of ${questionCount} answers. Verify every answer manually.`
+    text: diagnosticText.join("\n\n---\n\n"),
+    note: recognized
+      ? `Recognition suggested ${recognized} of ${questionCount} answers. Verify every answer manually.`
       : errors.length
         ? `No answers detected. ${errors.join(" ")}`
-        : "Tesseract could not detect answers in this image. Please check the image or enter answers manually."
+        : "Neither recognition method detected reliable answers. Please review the original image and enter answers manually."
   };
 }
