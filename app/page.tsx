@@ -173,6 +173,8 @@ export default function Home() {
         );
 
         let answers = Array(activeExam.questionCount).fill("");
+        let ocrText = "";
+        let ocrNote = "";
 
         if (file.type.startsWith("image/")) {
           imageCount++;
@@ -185,13 +187,19 @@ export default function Home() {
             );
 
             answers = result.answers;
+            ocrText = result.text || "";
+            ocrNote = result.note || "";
             totalDetected += result.recognized;
           } catch (error) {
             console.error("MARKPRO OCR error:", error);
+            ocrNote = error instanceof Error
+              ? error.message
+              : "OCR processing failed.";
             failedCount++;
           }
         } else {
           pdfCount++;
+          ocrNote = "PDF files are saved for manual review in this version.";
         }
 
         newRows.push({
@@ -202,6 +210,8 @@ export default function Home() {
           fileType: file.type,
           fileData: file,
           answers,
+          ocrText,
+          ocrNote,
           score: 0,
           correct: 0,
           wrong: 0,
@@ -839,6 +849,33 @@ function ScriptReview({
             OCR suggestions currently filled: {detectedCount} of {exam?.questionCount || answers.length}.
             Check the original image and correct any mistakes. These are suggestions, not confirmed answers.
           </div>
+
+          {script.ocrNote && (
+            <p style={{ marginTop: 8 }}>{script.ocrNote}</p>
+          )}
+
+          {script.fileType.startsWith("image/") && (
+            <details style={{
+              margin: "10px 0",
+              padding: 10,
+              border: "1px solid #2a3b59",
+              borderRadius: 8
+            }}>
+              <summary style={{ cursor: "pointer", fontWeight: 600 }}>
+                View raw OCR text (diagnostic)
+              </summary>
+
+              <pre style={{
+                whiteSpace: "pre-wrap",
+                overflowWrap: "anywhere",
+                fontSize: 12,
+                marginTop: 10,
+                color: "#cbd5e1"
+              }}>
+                {script.ocrText?.trim() || "The OCR engine returned no readable text for this image."}
+              </pre>
+            </details>
+          )}
 
           <div className="answergrid">
             {Array.from(
