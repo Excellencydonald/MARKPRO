@@ -10,6 +10,8 @@
     "lint": "eslint ."
   },
   "dependencies": {
+    "@huggingface/transformers": "^4.3.2",
+    "@paddleocr/paddleocr-js": "^0.4.2",
     "autoprefixer": "^10.4.20",
     "dexie": "^4.0.11",
     "jspdf": "^2.5.2",
