@@ -14,8 +14,33 @@ type OCRLine = {
   poly?: number[][];
 };
 
+const PASS_TIMEOUT = 30000;
+
 let paddlePromise: Promise<any> | null = null;
 let handwritingPromise: Promise<any> | null = null;
+
+function withTimeout<T>(
+  task: Promise<T>,
+  milliseconds: number,
+  label: string
+): Promise<T> {
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => {
+      reject(new Error(`${label} timed out after ${milliseconds / 1000} seconds.`));
+    }, milliseconds);
+
+    task.then(
+      value => {
+        clearTimeout(timer);
+        resolve(value);
+      },
+      error => {
+        clearTimeout(timer);
+        reject(error);
+      }
+    );
+  });
+}
 
 async function getPaddleOCR() {
   if (!paddlePromise) {
@@ -84,16 +109,14 @@ function parseAnswers(
   options: string[]
 ): string[] {
   const answers = Array(questionCount).fill("");
-  const allowed = new Set(
-    options.map(option => option.toUpperCase())
-  );
+  const allowed = new Set(options.map(option => option.toUpperCase()));
 
   const lines = normalizeText(text)
     .split("\n")
     .map(line => line.trim())
     .filter(Boolean);
 
-  // Numbered answers: 1. A, (3) C, 3 - C, etc.
+  // Numbered formats such as 1. A, (3) C and 4 - B.
   for (const line of lines) {
     const match = line.match(
       /(?:^|[^0-9])(\d{1,3})\s*[).}\]:：.\-]?\s*[^A-J\n]{0,5}([A-J])(?:\b|$)/i
@@ -113,7 +136,7 @@ function parseAnswers(
     }
   }
 
-  // Question number and answer on adjacent lines.
+  // Number on one line, answer on the next.
   if (answers.filter(Boolean).length < 2) {
     for (let i = 0; i < lines.length - 1; i++) {
       const numberMatch = lines[i].match(
@@ -166,6 +189,28 @@ function parseAnswers(
   return answers;
 }
 
+function mergeAnswers(target: string[], incoming: string[]) {
+  incoming.forEach((answer, index) => {
+    if (!target[index] && answer) {
+      target[index] = answer;
+    }
+  });
+}
+
+async function recognizeWithPaddle(image: Blob): Promise<{
+  text: string;
+  lines: OCRLine[];
+}> {
+  const engine = await getPaddleOCR();
+  const [result] = await engine.predict(image);
+  const lines: OCRLine[] = result?.items || [];
+
+  return {
+    text: lines.map(line => line.text || "").join("\n"),
+    lines
+  };
+}
+
 function cropPolygon(
   source: ImageBitmap,
   polygon: number[][]
@@ -210,38 +255,25 @@ function cropPolygon(
   return canvas;
 }
 
-async function recognizeWithPaddle(image: Blob): Promise<{
-  text: string;
-  lines: OCRLine[];
-}> {
-  const engine = await getPaddleOCR();
-  const [result] = await engine.predict(image);
-
-  const lines: OCRLine[] = result?.items || [];
-
-  return {
-    text: lines.map(line => line.text || "").join("\n"),
-    lines
-  };
-}
-
 async function recognizeHandwriting(
   image: Blob,
   lines: OCRLine[]
 ): Promise<string> {
-  if (!lines.some(line => line.poly?.length)) return "";
+  const validLines = lines.filter(
+    line => line.poly && line.poly.length >= 4
+  );
+
+  if (!validLines.length) return "";
 
   const model = await getHandwritingModel();
   const bitmap = await createImageBitmap(image);
 
   try {
-    const sortedLines = [...lines]
-      .filter(line => line.poly && line.poly.length >= 4)
-      .sort((a, b) => {
-        const ay = Math.min(...a.poly!.map(point => point[1]));
-        const by = Math.min(...b.poly!.map(point => point[1]));
-        return ay - by;
-      });
+    const sortedLines = [...validLines].sort((a, b) => {
+      const ay = Math.min(...a.poly!.map(point => point[1]));
+      const by = Math.min(...b.poly!.map(point => point[1]));
+      return ay - by;
+    });
 
     const output: string[] = [];
 
@@ -249,15 +281,11 @@ async function recognizeHandwriting(
       const crop = cropPolygon(bitmap, line.poly!);
       if (!crop) continue;
 
-      try {
-        const result = await model(crop);
-        const generated = result?.[0]?.generated_text;
+      const result = await model(crop);
+      const generated = result?.[0]?.generated_text;
 
-        if (generated) {
-          output.push(generated.trim());
-        }
-      } catch (error) {
-        console.warn("TrOCR line error:", error);
+      if (generated) {
+        output.push(generated.trim());
       }
     }
 
@@ -294,7 +322,6 @@ async function makeEnhancedImage(
       const frame = context.getImageData(0, 0, width, height);
       const pixels = frame.data;
 
-      // Grayscale and contrast enhancement.
       for (let i = 0; i < pixels.length; i += 4) {
         const gray =
           0.299 * pixels[i] +
@@ -320,7 +347,7 @@ async function makeEnhancedImage(
       bitmap.close();
     }
   } catch (error) {
-    console.warn("Image enhancement skipped:", error);
+    console.warn("Image enhancement failed:", error);
     return null;
   }
 }
@@ -338,37 +365,37 @@ async function recognizeWithTesseract(
   }
 }
 
-function mergeAnswers(
-  target: string[],
-  incoming: string[]
-) {
-  incoming.forEach((answer, index) => {
-    if (!target[index] && answer) {
-      target[index] = answer;
-    }
-  });
-}
-
 export async function recognizeAnswerSheet(
   image: Blob,
   questionCount: number,
   options: string[]
 ): Promise<RecognitionResult> {
-  const allText: string[] = [];
+  if (typeof window === "undefined") {
+    throw new Error("Recognition must run in a browser.");
+  }
+
+  if (!image || image.size === 0) {
+    throw new Error("The selected image is empty.");
+  }
+
   const answers = Array(questionCount).fill("");
+  const allText: string[] = [];
   const errors: string[] = [];
 
   // Pass 1: PaddleOCR.
   let paddleLines: OCRLine[] = [];
 
   try {
-    const paddle = await recognizeWithPaddle(image);
+    const paddle = await withTimeout(
+      recognizeWithPaddle(image),
+      PASS_TIMEOUT,
+      "PaddleOCR"
+    );
 
     paddleLines = paddle.lines;
 
     if (paddle.text) {
       allText.push("[PaddleOCR]\n" + paddle.text);
-
       mergeAnswers(
         answers,
         parseAnswers(paddle.text, questionCount, options)
@@ -376,20 +403,25 @@ export async function recognizeAnswerSheet(
     }
   } catch (error) {
     console.error("PaddleOCR failed:", error);
-    errors.push("PaddleOCR was unavailable for this image.");
+    errors.push(
+      error instanceof Error ? error.message : "PaddleOCR failed."
+    );
   }
 
-  // Pass 2: TrOCR handwriting recognition.
-  if (answers.filter(Boolean).length < questionCount && paddleLines.length) {
+  // Pass 2: TrOCR, only when PaddleOCR found text regions.
+  if (
+    answers.filter(Boolean).length < questionCount &&
+    paddleLines.length
+  ) {
     try {
-      const handwritingText = await recognizeHandwriting(
-        image,
-        paddleLines
+      const handwritingText = await withTimeout(
+        recognizeHandwriting(image, paddleLines),
+        PASS_TIMEOUT,
+        "TrOCR"
       );
 
       if (handwritingText) {
         allText.push("[TrOCR handwriting]\n" + handwritingText);
-
         mergeAnswers(
           answers,
           parseAnswers(handwritingText, questionCount, options)
@@ -397,49 +429,65 @@ export async function recognizeAnswerSheet(
       }
     } catch (error) {
       console.error("TrOCR failed:", error);
-      errors.push("The handwriting model could not finish reading.");
+      errors.push(
+        error instanceof Error ? error.message : "TrOCR failed."
+      );
     }
   }
 
   // Pass 3: Tesseract on the original image.
   if (answers.filter(Boolean).length < questionCount) {
     try {
-      const originalText = await recognizeWithTesseract(image);
+      const originalText = await withTimeout(
+        recognizeWithTesseract(image),
+        PASS_TIMEOUT,
+        "Tesseract original image"
+      );
 
       if (originalText) {
         allText.push("[Tesseract original]\n" + originalText);
-
         mergeAnswers(
           answers,
           parseAnswers(originalText, questionCount, options)
         );
       }
     } catch (error) {
-      console.error("Tesseract original-image pass failed:", error);
-      errors.push("The standard OCR pass failed.");
+      console.error("Tesseract original pass failed:", error);
+      errors.push(
+        error instanceof Error ? error.message : "Tesseract failed."
+      );
     }
   }
 
   // Pass 4: Tesseract on an enhanced image.
   if (answers.filter(Boolean).length < questionCount) {
-    const enhanced = await makeEnhancedImage(image);
+    try {
+      const enhanced = await withTimeout(
+        makeEnhancedImage(image),
+        10000,
+        "Image enhancement"
+      );
 
-    if (enhanced) {
-      try {
-        const enhancedText = await recognizeWithTesseract(enhanced);
+      if (enhanced) {
+        const enhancedText = await withTimeout(
+          recognizeWithTesseract(enhanced),
+          PASS_TIMEOUT,
+          "Tesseract enhanced image"
+        );
 
         if (enhancedText) {
-          allText.push("[Tesseract enhanced image]\n" + enhancedText);
-
+          allText.push("[Tesseract enhanced]\n" + enhancedText);
           mergeAnswers(
             answers,
             parseAnswers(enhancedText, questionCount, options)
           );
         }
-      } catch (error) {
-        console.error("Enhanced OCR failed:", error);
-        errors.push("The enhanced OCR retry failed.");
       }
+    } catch (error) {
+      console.error("Enhanced OCR failed:", error);
+      errors.push(
+        error instanceof Error ? error.message : "Enhanced OCR failed."
+      );
     }
   }
 
@@ -450,9 +498,9 @@ export async function recognizeAnswerSheet(
     recognized,
     text: allText.join("\n\n---\n\n"),
     note: recognized
-      ? `Recognition suggested ${recognized} of ${questionCount} answers. Review every suggestion against the original sheet before marking.`
+      ? `Recognition suggested ${recognized} of ${questionCount} answers. Check every suggestion against the original sheet.`
       : errors.length
-        ? `No answers were detected. ${errors.join(" ")} You can still enter answers manually.`
-        : "No answers were confidently detected. Try a clearer, well-lit image or enter answers manually."
+        ? `No answers were detected. ${errors.join(" ")} You can enter answers manually.`
+        : "No answers were confidently detected. Try a clearer image or enter answers manually."
   };
 }
