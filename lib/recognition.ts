@@ -46,7 +46,7 @@ function parseAnswers(
     .map(x => x.trim())
     .filter(Boolean);
 
-  // Numbered answers: 1. A, 2) B, 3 - C.
+  // Numbered answers such as 1. A or 2) B.
   for (const line of lines) {
     const match = line.match(
       /^\s*[\[(]?\s*(\d{1,3})\s*[\])}.:\-]?\s*([A-J])\s*$/i
@@ -90,17 +90,15 @@ function parseAnswers(
     }
   }
 
-  // One answer letter per line.
+  // Only use a clean one-letter-per-line list when
+  // no numbered answers were found.
   const letterLines = lines.map(line => {
     const cleaned = line
       .replace(/^\s*\d{1,3}\s*[).:\-]?\s*/, "")
-      .replace(/[^A-J]/g, " ")
       .trim();
 
-    const tokens = cleaned.split(/\s+/).filter(Boolean);
-
-    return tokens.length === 1 && allowed.has(tokens[0])
-      ? tokens[0]
+    return /^[A-J]$/i.test(cleaned)
+      ? cleaned.toUpperCase()
       : "";
   });
 
@@ -113,7 +111,7 @@ function parseAnswers(
     cleanLetters
       .slice(0, questionCount)
       .forEach((answer, index) => {
-        answers[index] = answer;
+        answers[index] = allowed.has(answer) ? answer : "";
       });
   }
 
@@ -145,15 +143,172 @@ async function getHandwritingModel(): Promise<OCRPipeline> {
   }
 }
 
-async function createEnhancedImage(image: Blob): Promise<Blob | null> {
+/**
+ * Crop the page into horizontal answer rows.
+ * This works best when answers are arranged in a
+ * reasonably even vertical list.
+ */
+async function createAnswerRows(
+  image: Blob,
+  questionCount: number
+): Promise<Blob[]> {
+  const bitmap = await createImageBitmap(image);
+
+  try {
+    const rows: Blob[] = [];
+
+    const topMargin = Math.floor(bitmap.height * 0.04);
+    const bottomMargin = Math.floor(bitmap.height * 0.04);
+    const usableHeight =
+      bitmap.height - topMargin - bottomMargin;
+
+    const rowHeight = usableHeight / questionCount;
+
+    if (rowHeight < 8) {
+      throw new Error("Image is too small for row recognition.");
+    }
+
+    const scale = Math.min(2, 1600 / bitmap.width);
+
+    for (let i = 0; i < questionCount; i++) {
+      const center = topMargin + (i + 0.5) * rowHeight;
+      const cropHeight = Math.min(
+        bitmap.height,
+        Math.max(1, Math.ceil(rowHeight * 1.25))
+      );
+
+      const sourceY = Math.max(
+        0,
+        Math.min(
+          bitmap.height - cropHeight,
+          Math.floor(center - cropHeight / 2)
+        )
+      );
+
+      const canvas = document.createElement("canvas");
+      canvas.width = Math.max(1, Math.round(bitmap.width * scale));
+      canvas.height = Math.max(1, Math.round(cropHeight * scale));
+
+      const context = canvas.getContext("2d");
+
+      if (!context) continue;
+
+      context.imageSmoothingEnabled = true;
+      context.imageSmoothingQuality = "high";
+
+      context.drawImage(
+        bitmap,
+        0,
+        sourceY,
+        bitmap.width,
+        cropHeight,
+        0,
+        0,
+        canvas.width,
+        canvas.height
+      );
+
+      const blob = await new Promise<Blob | null>(resolve => {
+        canvas.toBlob(resolve, "image/png");
+      });
+
+      if (blob) rows.push(blob);
+    }
+
+    return rows;
+  } finally {
+    bitmap.close();
+  }
+}
+
+/**
+ * Accept only an isolated answer letter.
+ * Words and multiple-letter outputs are rejected
+ * instead of being guessed.
+ */
+function extractSingleAnswer(
+  text: string,
+  options: string[]
+): string {
+  const allowed = new Set(options.map(x => x.toUpperCase()));
+
+  const tokens = normalizeText(text)
+    .split(/[^A-Z]+/)
+    .filter(Boolean);
+
+  const candidates = tokens.filter(
+    token => token.length === 1 && allowed.has(token)
+  );
+
+  const unique = [...new Set(candidates)];
+
+  return unique.length === 1 ? unique[0] : "";
+}
+
+async function recognizeRows(
+  image: Blob,
+  questionCount: number,
+  options: string[]
+): Promise<{
+  answers: string[];
+  diagnostics: string[];
+}> {
+  const recognizer = await getHandwritingModel();
+
+  const rows = await createAnswerRows(image, questionCount);
+  const answers = Array(questionCount).fill("");
+  const diagnostics: string[] = [];
+
+  // Keep mobile processing manageable.
+  const maximumRows = Math.min(rows.length, 100);
+
+  for (let i = 0; i < maximumRows; i++) {
+    try {
+      const output = await recognizer(rows[i]);
+
+      const text = output
+        .map(item => item.generated_text || "")
+        .filter(Boolean)
+        .join(" ");
+
+      if (text.trim()) {
+        diagnostics.push(
+          `[Handwriting row ${i + 1}]\n${text}`
+        );
+
+        answers[i] = extractSingleAnswer(text, options);
+      }
+    } catch (error) {
+      console.error(
+        `MARKPRO handwriting row ${i + 1} failed:`,
+        error
+      );
+
+      diagnostics.push(
+        `[Handwriting row ${i + 1}]\nRecognition failed.`
+      );
+    }
+  }
+
+  if (questionCount > maximumRows) {
+    diagnostics.push(
+      `Handwriting recognition was limited to ${maximumRows} rows on this device.`
+    );
+  }
+
+  return { answers, diagnostics };
+}
+
+async function createEnhancedImage(
+  image: Blob
+): Promise<Blob | null> {
   try {
     const bitmap = await createImageBitmap(image);
 
     try {
-      const maxDimension = 1800;
       const scale = Math.min(
         2,
-        maxDimension / Math.max(bitmap.width, bitmap.height)
+        1800 / Math.max(bitmap.width, bitmap.height)
       );
 
       const canvas = document.createElement("canvas");
@@ -165,6 +320,7 @@ async function createEnhancedImage(image: Blob): Promise<Blob | null> {
 
       context.imageSmoothingEnabled = true;
       context.imageSmoothingQuality = "high";
+
       context.drawImage(
         bitmap,
         0,
@@ -212,97 +368,6 @@ async function createEnhancedImage(image: Blob): Promise<Blob | null> {
   }
 }
 
-// Divide the page into overlapping horizontal sections.
-// This gives the handwriting model smaller image regions.
-async function createSections(image: Blob): Promise<Blob[]> {
-  const bitmap = await createImageBitmap(image);
-
-  try {
-    const sections: Blob[] = [];
-    const sectionCount = 3;
-    const overlap = 0.08;
-
-    for (let i = 0; i < sectionCount; i++) {
-      const start = Math.max(
-        0,
-        Math.floor(
-          bitmap.height *
-          (i / sectionCount - overlap / 2)
-        )
-      );
-
-      const end = Math.min(
-        bitmap.height,
-        Math.ceil(
-          bitmap.height *
-          ((i + 1) / sectionCount + overlap / 2)
-        )
-      );
-
-      const canvas = document.createElement("canvas");
-      canvas.width = bitmap.width;
-      canvas.height = end - start;
-
-      const context = canvas.getContext("2d");
-      if (!context) continue;
-
-      context.drawImage(
-        bitmap,
-        0,
-        start,
-        bitmap.width,
-        end - start,
-        0,
-        0,
-        bitmap.width,
-        end - start
-      );
-
-      const section = await new Promise<Blob | null>(resolve => {
-        canvas.toBlob(resolve, "image/png");
-      });
-
-      if (section) sections.push(section);
-    }
-
-    return sections;
-  } finally {
-    bitmap.close();
-  }
-}
-
-async function runHandwritingRecognition(
-  image: Blob
-): Promise<string[]> {
-  const recognizer = await getHandwritingModel();
-  const sections = await createSections(image);
-  const results: string[] = [];
-
-  for (let i = 0; i < sections.length; i++) {
-    try {
-      const output = await recognizer(sections[i]);
-
-      const text = output
-        .map(item => item.generated_text || "")
-        .filter(Boolean)
-        .join("\n");
-
-      if (text.trim()) {
-        results.push(
-          `[Handwriting model section ${i + 1}]\n${text}`
-        );
-      }
-    } catch (error) {
-      console.error(
-        `MARKPRO handwriting section ${i + 1} failed:`,
-        error
-      );
-    }
-  }
-
-  return results;
-}
-
 export async function recognizeAnswerSheet(
   image: Blob,
   questionCount: number,
@@ -316,23 +381,36 @@ export async function recognizeAnswerSheet(
     throw new Error("The selected image is empty.");
   }
 
+  if (!questionCount || questionCount < 1) {
+    throw new Error("The question count is invalid.");
+  }
+
   const answers = Array(questionCount).fill("");
   const diagnosticText: string[] = [];
   const errors: string[] = [];
 
-  // Handwriting recognition.
+  // First attempt: handwriting recognition, one row at a time.
   try {
-    diagnosticText.push(
-      ...await runHandwritingRecognition(image)
+    const result = await recognizeRows(
+      image,
+      questionCount,
+      options
     );
+
+    result.answers.forEach((answer, index) => {
+      if (answer) answers[index] = answer;
+    });
+
+    diagnosticText.push(...result.diagnostics);
   } catch (error) {
     console.error("MARKPRO handwriting model error:", error);
+
     errors.push(
-      "Handwriting model could not run. Check your internet connection and try again."
+      "Handwriting model could not run. Check your internet connection."
     );
   }
 
-  // Read the original image with Tesseract as a second method.
+  // Second attempt: Tesseract on the original image.
   let worker: Awaited<ReturnType<typeof createWorker>> | null = null;
 
   try {
@@ -354,16 +432,18 @@ export async function recognizeAnswerSheet(
     );
 
     originalAnswers.forEach((answer, index) => {
-      if (answer) answers[index] = answer;
+      if (!answers[index] && answer) {
+        answers[index] = answer;
+      }
     });
 
-    // Try the enhanced image when answers are still missing.
+    // Third attempt: enhanced image.
     if (answers.filter(Boolean).length < questionCount) {
       const enhanced = await createEnhancedImage(image);
 
       if (enhanced) {
-        const enhancedResult = await worker.recognize(enhanced);
-        const enhancedText = enhancedResult.data.text || "";
+        const result = await worker.recognize(enhanced);
+        const enhancedText = result.data.text || "";
 
         if (enhancedText.trim()) {
           diagnosticText.push(
@@ -403,6 +483,6 @@ export async function recognizeAnswerSheet(
       ? `Recognition suggested ${recognized} of ${questionCount} answers. Verify every answer manually.`
       : errors.length
         ? `No answers detected. ${errors.join(" ")}`
-        : "Neither recognition method detected reliable answers. Please review the original image and enter answers manually."
+        : "No reliable answers detected. Please review the original image and enter answers manually."
   };
 }
